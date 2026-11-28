@@ -58,5 +58,6 @@ Este projeto foi construído sob a restrição intencional de **custo zero de ho
 Como a aplicação não exige transpilação ou *bundlers*, basta servir os arquivos estáticos:
 
 1. Faça um fork ou clone este repositório:
+
    ```bash
-   git clone [https://github.com/](https://github.com/)CleyGB-Dev/fluxo-loja.git
+   git clone [https://github.com/CleyGB-Dev/fluxo-loja.git](https://github.com/CleyGB-Dev/fluxo-loja.git)
