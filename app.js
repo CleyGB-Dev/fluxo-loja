@@ -274,7 +274,7 @@ function startRealtimePolling() {
     if (document.visibilityState === 'visible' && !hasOpenModal && !isSyncingGist) {
       syncWithGist({ pushAfterPull: false, silent: true });
     }
-  }, 25000);
+  }, 4000);
 }
 
 function stopRealtimePolling() {
