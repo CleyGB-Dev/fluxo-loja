@@ -20,6 +20,8 @@ let pinBuffer = '';
 let charts = { income: null, expense: null, evolution: null };
 
 let isSyncingGist = false;
+let hasPendingCloudPush = false;
+let lastInteractionAt = Date.now();
 let syncTimer = null;
 let pollInterval = null;
 
@@ -42,13 +44,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   const gistCfg = getGistConfig();
   if (gistCfg.token) {
     document.getElementById('btn-sync-now').classList.remove('hidden');
-    if (gistCfg.gistId) {
-      await syncWithGist({ pushAfterPull: false, silent: true });
-      startRealtimePolling();
-    } else {
-      await syncWithGist({ pushAfterPull: true, silent: true });
-      startRealtimePolling();
-    }
+    await syncWithGist({ pushIfDirty: !gistCfg.gistId, silent: true });
+    startRealtimePolling();
   }
 });
 
@@ -221,8 +218,22 @@ function statesAreEqual(a, b) {
 }
 
 // ==========================================
-// PERSISTÊNCIA LOCAL & SYNC AUTOMÁTICO
+// PERSISTÊNCIA LOCAL & SYNC ADAPTATIVO
 // ==========================================
+function touchUserActivity() {
+  lastInteractionAt = Date.now();
+  if (document.visibilityState === 'visible') {
+    const cfg = getGistConfig();
+    if (cfg.token && cfg.gistId && !isSyncingGist) {
+      startRealtimePolling();
+    }
+  }
+}
+
+['pointerdown', 'keydown', 'scroll'].forEach(evt => {
+  window.addEventListener(evt, touchUserActivity, { passive: true });
+});
+
 function loadLocalData() {
   const raw = localStorage.getItem(STORAGE_KEY);
   if (raw) {
@@ -247,6 +258,7 @@ async function persistData(syncCloud = true) {
   renderAll();
 
   if (syncCloud) {
+    hasPendingCloudPush = true;
     const cfg = getGistConfig();
     if (cfg.token) {
       scheduleGistSync(1200);
@@ -257,8 +269,13 @@ async function persistData(syncCloud = true) {
 function scheduleGistSync(delayMs = 1200) {
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => {
-    syncWithGist({ pushAfterPull: true, silent: true });
+    syncWithGist({ pushIfDirty: true, silent: true });
   }, delayMs);
+}
+
+function getCurrentPollIntervalMs() {
+  const idleMs = Date.now() - lastInteractionAt;
+  return idleMs > 120000 ? 30000 : 10000;
 }
 
 function startRealtimePolling() {
@@ -266,14 +283,15 @@ function startRealtimePolling() {
   const cfg = getGistConfig();
   if (!cfg.token || !cfg.gistId) return;
 
+  const intervalMs = getCurrentPollIntervalMs();
   pollInterval = setInterval(() => {
     const hasOpenModal = document.querySelector(
       '#modal-transaction:not(.hidden), #modal-categories:not(.hidden), #modal-shortcuts:not(.hidden), #modal-settings:not(.hidden)'
     );
     if (document.visibilityState === 'visible' && !hasOpenModal && !isSyncingGist) {
-      syncWithGist({ pushAfterPull: false, silent: true });
+      syncWithGist({ pushIfDirty: hasPendingCloudPush, silent: true });
     }
-  }, 4000);
+  }, intervalMs);
 }
 
 function stopRealtimePolling() {
@@ -285,17 +303,23 @@ function stopRealtimePolling() {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
+    lastInteractionAt = Date.now();
     const cfg = getGistConfig();
     if (cfg.token && cfg.gistId && !isSyncingGist) {
-      syncWithGist({ pushAfterPull: false, silent: true });
+      syncWithGist({ pushIfDirty: hasPendingCloudPush, silent: true });
+      startRealtimePolling();
     }
+  } else {
+    stopRealtimePolling();
   }
 });
 
 window.addEventListener('focus', () => {
+  lastInteractionAt = Date.now();
   const cfg = getGistConfig();
   if (cfg.token && cfg.gistId && !isSyncingGist) {
-    syncWithGist({ pushAfterPull: false, silent: true });
+    syncWithGist({ pushIfDirty: hasPendingCloudPush, silent: true });
+    startRealtimePolling();
   }
 });
 
@@ -324,6 +348,7 @@ async function saveGistConfig() {
 
   if (!token) {
     stopRealtimePolling();
+    hasPendingCloudPush = false;
     localStorage.removeItem(GIST_CFG_KEY);
     document.getElementById('btn-sync-now').classList.add('hidden');
     setSyncStatus('local', 'Armazenamento Local');
@@ -333,25 +358,28 @@ async function saveGistConfig() {
 
   localStorage.setItem(GIST_CFG_KEY, JSON.stringify({ token, gistId }));
   document.getElementById('btn-sync-now').classList.remove('hidden');
+  hasPendingCloudPush = true;
 
-  await syncWithGist({ pushAfterPull: true, silent: false });
+  await syncWithGist({ pushIfDirty: true, silent: false });
   startRealtimePolling();
   closeModal('modal-settings');
 }
 
 async function manualSyncGist() {
   clearTimeout(syncTimer);
-  await syncWithGist({ pushAfterPull: true, silent: false });
+  await syncWithGist({ pushIfDirty: true, silent: false });
 }
 
-async function syncWithGist({ pushAfterPull = true, silent = false } = {}) {
+async function syncWithGist({ pushIfDirty = false, silent = false } = {}) {
   const cfg = getGistConfig();
   if (!cfg.token || isSyncingGist) return;
 
   isSyncingGist = true;
-  setSyncStatus('syncing', 'Sincronizando...');
+  if (!silent) setSyncStatus('syncing', 'Sincronizando...');
 
   try {
+    let remoteState = null;
+
     if (cfg.gistId) {
       const res = await fetch(`https://api.github.com/gists/${cfg.gistId}?_t=${Date.now()}`, {
         headers: {
@@ -367,7 +395,7 @@ async function syncWithGist({ pushAfterPull = true, silent = false } = {}) {
       const file = data.files && data.files['financeiro-loja.json'];
 
       if (file && file.content) {
-        const remoteState = ensureSyncMeta(JSON.parse(file.content));
+        remoteState = ensureSyncMeta(JSON.parse(file.content));
         const merged = mergeAppStates(appState, remoteState);
         const changedLocally = !statesAreEqual(merged, appState);
 
@@ -381,7 +409,10 @@ async function syncWithGist({ pushAfterPull = true, silent = false } = {}) {
       }
     }
 
-    if (pushAfterPull || !cfg.gistId) {
+    const differsFromRemote = !remoteState || !statesAreEqual(appState, remoteState);
+    const shouldPush = !cfg.gistId || (pushIfDirty && differsFromRemote);
+
+    if (shouldPush) {
       appState.updatedAt = Date.now();
       saveLocalOnly();
 
@@ -422,6 +453,7 @@ async function syncWithGist({ pushAfterPull = true, silent = false } = {}) {
       }
     }
 
+    hasPendingCloudPush = false;
     setSyncStatus('ok', 'Sincronizado (Gist)');
   } catch (err) {
     setSyncStatus('error', navigator.onLine ? 'Erro Gist' : 'Offline (Local)');
