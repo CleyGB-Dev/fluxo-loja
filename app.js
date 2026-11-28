@@ -40,22 +40,67 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   setPeriod('month');
+  updateHeaderUserBadge();
   lucide.createIcons();
   registerServiceWorker();
 
   const gistCfg = getGistConfig();
-  if (gistCfg.token) {
+  if (gistCfg.token && gistCfg.gistId) {
     document.getElementById('btn-sync-now').classList.remove('hidden');
-    if (gistCfg.gistId) {
-      await syncWithGist({ pushIfDirty: false, silent: true });
-      startRealtimePolling();
-    }
+    await syncWithGist({ pushIfDirty: false, silent: true });
+    startRealtimePolling();
   }
 });
 
 function registerServiceWorker() {
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./service-worker.js').catch(() => {});
+  }
+}
+
+function updateHeaderUserBadge() {
+  const username = getActiveUsername();
+  const cfg = getGistConfig();
+  const badge = document.getElementById('header-username-badge');
+  const text = document.getElementById('header-username-text');
+  if (!badge || !text) return;
+
+  if (username && cfg.token && cfg.gistId) {
+    text.textContent = `@${username}`;
+    badge.classList.remove('hidden');
+  } else {
+    text.textContent = '';
+    badge.classList.add('hidden');
+  }
+}
+
+function updateAuthModalPanels() {
+  const username = getActiveUsername();
+  const cfg = getGistConfig();
+  const isLogged = Boolean(username && cfg.token && cfg.gistId);
+
+  const loginPanel = document.getElementById('auth-login-panel');
+  const loggedPanel = document.getElementById('auth-logged-panel');
+  const display = document.getElementById('logged-user-display');
+  const gistInput = document.getElementById('cfg-gist-id');
+
+  if (loginPanel) loginPanel.classList.toggle('hidden', isLogged);
+  if (loggedPanel) loggedPanel.classList.toggle('hidden', !isLogged);
+  if (display) display.textContent = `@${username}`;
+  if (gistInput) gistInput.value = cfg.gistId || '';
+}
+
+function toggleFieldVisibility(inputId, btn) {
+  const input = document.getElementById(inputId);
+  if (!input) return;
+
+  const isPassword = input.type === 'password';
+  input.type = isPassword ? 'text' : 'password';
+
+  const icon = btn.querySelector('i, svg');
+  if (icon) {
+    icon.setAttribute('data-lucide', isPassword ? 'eye-off' : 'eye');
+    lucide.createIcons();
   }
 }
 
@@ -396,8 +441,8 @@ async function handleUserAuthSubmit(mode = 'login') {
     const session = await authenticateOrRegisterUser({ token, username, password, mode });
 
     if (passEl) passEl.value = '';
-    const gistInput = document.getElementById('cfg-gist-id');
-    if (gistInput) gistInput.value = session.gistId;
+    updateHeaderUserBadge();
+    updateAuthModalPanels();
 
     document.getElementById('btn-sync-now').classList.remove('hidden');
     hasPendingCloudPush = false;
@@ -405,7 +450,7 @@ async function handleUserAuthSubmit(mode = 'login') {
     await syncWithGist({ pushIfDirty: false, silent: false });
     startRealtimePolling();
     closeModal('modal-settings');
-    showToast(`Conectado como ${session.username}!`);
+    showToast(`Conectado como @${session.username}!`);
   } catch (err) {
     setSyncStatus('error', 'Falha no login');
     showToast(err.message || 'Erro ao autenticar.');
@@ -417,10 +462,19 @@ function logoutGistSession() {
   hasPendingCloudPush = false;
   localStorage.removeItem(SESSION_USER_KEY);
   localStorage.removeItem(GIST_CFG_KEY);
+
+  const tokenEl = document.getElementById('cfg-gist-token');
+  const userEl = document.getElementById('cfg-username');
+  const passEl = document.getElementById('cfg-password');
+  if (tokenEl) tokenEl.value = '';
+  if (userEl) userEl.value = '';
+  if (passEl) passEl.value = '';
+
+  updateHeaderUserBadge();
+  updateAuthModalPanels();
   document.getElementById('btn-sync-now').classList.add('hidden');
   setSyncStatus('local', 'Armazenamento Local');
-  closeModal('modal-settings');
-  showToast('Sessão encerrada. Dados locais mantidos.');
+  showToast('Sessão encerrada.');
 }
 
 // ==========================================
@@ -548,34 +602,6 @@ function setSyncStatus(state, text) {
   );
 }
 
-async function saveGistConfig() {
-  const token = document.getElementById('cfg-gist-token').value.trim();
-  const gistIdInput = document.getElementById('cfg-gist-id');
-  const gistId = gistIdInput ? gistIdInput.value.trim() : getGistConfig().gistId;
-  const userEl = document.getElementById('cfg-username');
-  const passEl = document.getElementById('cfg-password');
-  const username = userEl ? userEl.value.trim() : '';
-  const password = passEl ? passEl.value : '';
-
-  if (!token) {
-    logoutGistSession();
-    return;
-  }
-
-  if (username && password) {
-    await handleUserAuthSubmit('login');
-    return;
-  }
-
-  localStorage.setItem(GIST_CFG_KEY, JSON.stringify({ token, gistId }));
-  document.getElementById('btn-sync-now').classList.remove('hidden');
-  hasPendingCloudPush = true;
-
-  await syncWithGist({ pushIfDirty: true, silent: false });
-  startRealtimePolling();
-  closeModal('modal-settings');
-}
-
 async function manualSyncGist() {
   clearTimeout(syncTimer);
   await syncWithGist({ pushIfDirty: true, silent: false });
@@ -583,7 +609,7 @@ async function manualSyncGist() {
 
 async function syncWithGist({ pushIfDirty = false, silent = false } = {}) {
   const cfg = getGistConfig();
-  if (!cfg.token || isSyncingGist) return;
+  if (!cfg.token || !cfg.gistId || isSyncingGist) return;
 
   isSyncingGist = true;
   if (!silent) setSyncStatus('syncing', 'Sincronizando...');
@@ -591,37 +617,35 @@ async function syncWithGist({ pushIfDirty = false, silent = false } = {}) {
   try {
     let remoteState = null;
 
-    if (cfg.gistId) {
-      const res = await fetch(`https://api.github.com/gists/${cfg.gistId}?_t=${Date.now()}`, {
-        headers: {
-          Authorization: `Bearer ${cfg.token}`,
-          Accept: 'application/vnd.github+json'
-        },
-        cache: 'no-store'
-      });
+    const res = await fetch(`https://api.github.com/gists/${cfg.gistId}?_t=${Date.now()}`, {
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        Accept: 'application/vnd.github+json'
+      },
+      cache: 'no-store'
+    });
 
-      if (!res.ok) throw new Error('Falha ao buscar Gist');
+    if (!res.ok) throw new Error('Falha ao buscar Gist');
 
-      const data = await res.json();
-      const file = data.files && data.files['financeiro-loja.json'];
+    const data = await res.json();
+    const file = data.files && data.files['financeiro-loja.json'];
 
-      if (file && file.content) {
-        remoteState = ensureSyncMeta(JSON.parse(file.content));
-        const merged = mergeAppStates(appState, remoteState);
-        const changedLocally = !statesAreEqual(merged, appState);
+    if (file && file.content) {
+      remoteState = ensureSyncMeta(JSON.parse(file.content));
+      const merged = mergeAppStates(appState, remoteState);
+      const changedLocally = !statesAreEqual(merged, appState);
 
-        appState = merged;
-        saveLocalOnly();
+      appState = merged;
+      saveLocalOnly();
 
-        if (changedLocally) {
-          renderAll();
-          if (silent) showToast('Extrato e gráficos atualizados!');
-        }
+      if (changedLocally) {
+        renderAll();
+        if (silent) showToast('Extrato e gráficos atualizados!');
       }
     }
 
     const differsFromRemote = !remoteState || !statesAreEqual(appState, remoteState);
-    const shouldPush = !cfg.gistId || (pushIfDirty && differsFromRemote);
+    const shouldPush = pushIfDirty && differsFromRemote;
 
     if (shouldPush) {
       appState.updatedAt = Date.now();
@@ -640,27 +664,13 @@ async function syncWithGist({ pushIfDirty = false, silent = false } = {}) {
         }
       };
 
-      const url = cfg.gistId
-        ? `https://api.github.com/gists/${cfg.gistId}`
-        : 'https://api.github.com/gists';
-      const method = cfg.gistId ? 'PATCH' : 'POST';
-
-      const pushRes = await fetch(url, {
-        method,
+      const pushRes = await fetch(`https://api.github.com/gists/${cfg.gistId}`, {
+        method: 'PATCH',
         headers: githubHeaders(cfg.token),
         body: JSON.stringify(payload)
       });
 
       if (!pushRes.ok) throw new Error('Erro na API GitHub');
-      const pushData = await pushRes.json();
-
-      if (!cfg.gistId && pushData.id) {
-        cfg.gistId = pushData.id;
-        localStorage.setItem(GIST_CFG_KEY, JSON.stringify(cfg));
-        const gistInput = document.getElementById('cfg-gist-id');
-        if (gistInput) gistInput.value = pushData.id;
-        showToast('Gist privado criado e sincronizado!');
-      }
     }
 
     hasPendingCloudPush = false;
@@ -939,8 +949,8 @@ function renderLog(baseTxs = null) {
     });
 
     const statusBadge = tx.paid
-      ? `<button onclick="toggleTxPaid('${tx.id}')" title="Marcar como pendente" class="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-zinc-100 dark:bg-zinc-800 text-zinc-500 hover:text-emerald-400">Efetivado</button>`
-      : `<button onclick="toggleTxPaid('${tx.id}')" title="Marcar como pago/recebido" class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500/15 text-amber-500 border border-amber-500/30">Pendente</button>`;
+      ? `<button type="button" onclick="toggleTxPaid('${tx.id}')" title="Marcar como pendente" class="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-zinc-100 dark:bg-zinc-800 text-zinc-500 hover:text-emerald-400">Efetivado</button>`
+      : `<button type="button" onclick="toggleTxPaid('${tx.id}')" title="Marcar como pago/recebido" class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500/15 text-amber-500 border border-amber-500/30">Pendente</button>`;
 
     return `
       <div class="p-4 flex items-center justify-between gap-3 hover:bg-zinc-50 dark:hover:bg-zinc-900/50 transition">
@@ -957,10 +967,10 @@ function renderLog(baseTxs = null) {
         </div>
 
         <div class="flex items-center gap-1 shrink-0">
-          <button onclick="editTransaction('${tx.id}')" class="p-2 rounded-lg text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-200 dark:hover:bg-zinc-800">
+          <button type="button" onclick="editTransaction('${tx.id}')" class="p-2 rounded-lg text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-200 dark:hover:bg-zinc-800">
             <i data-lucide="pencil" class="w-4 h-4"></i>
           </button>
-          <button onclick="deleteTransaction('${tx.id}')" class="p-2 rounded-lg text-zinc-400 hover:text-red-500 hover:bg-red-500/10">
+          <button type="button" onclick="deleteTransaction('${tx.id}')" class="p-2 rounded-lg text-zinc-400 hover:text-red-500 hover:bg-red-500/10">
             <i data-lucide="trash-2" class="w-4 h-4"></i>
           </button>
         </div>
@@ -1276,7 +1286,7 @@ function renderCategoriesModal() {
         <span class="font-bold ${c.type === 'income' ? 'text-emerald-500' : 'text-red-500'}">${c.name}</span>
         ${c.fee > 0 ? `<span class="ml-2 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500">Taxa: ${c.fee}%</span>` : ''}
       </div>
-      <button onclick="deleteCategory('${c.id}')" class="text-zinc-400 hover:text-red-500 p-1"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+      <button type="button" onclick="deleteCategory('${c.id}')" class="text-zinc-400 hover:text-red-500 p-1"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
     </div>
   `).join('');
   lucide.createIcons();
@@ -1309,7 +1319,7 @@ function renderShortcutsBar() {
     const cat = getCategoryById(sc.categoryId);
     const isInc = cat.type === 'income';
     return `
-      <button onclick="triggerShortcut('${sc.id}')" class="shrink-0 px-3.5 py-2 rounded-xl text-xs font-bold border transition active:scale-95 flex items-center gap-1.5 ${
+      <button type="button" onclick="triggerShortcut('${sc.id}')" class="shrink-0 px-3.5 py-2 rounded-xl text-xs font-bold border transition active:scale-95 flex items-center gap-1.5 ${
         isInc
           ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
           : 'bg-red-500/10 border-red-500/30 text-red-600 dark:text-red-400'
@@ -1355,7 +1365,7 @@ function renderShortcutsModal() {
   list.innerHTML = appState.shortcuts.map(sc => `
     <div class="py-2.5 flex items-center justify-between text-xs">
       <span class="font-semibold">${sc.label} ${sc.amount ? `(${formatBRL(sc.amount)})` : ''}</span>
-      <button onclick="deleteShortcut('${sc.id}')" class="text-zinc-400 hover:text-red-500 p-1"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+      <button type="button" onclick="deleteShortcut('${sc.id}')" class="text-zinc-400 hover:text-red-500 p-1"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
     </div>
   `).join('');
   lucide.createIcons();
@@ -1390,14 +1400,19 @@ function openModal(id) {
   if (id === 'modal-settings') {
     const cfg = getGistConfig();
     const tokenEl = document.getElementById('cfg-gist-token');
-    const gistEl = document.getElementById('cfg-gist-id');
     const userEl = document.getElementById('cfg-username');
     const passEl = document.getElementById('cfg-password');
 
-    if (tokenEl) tokenEl.value = cfg.token || '';
-    if (gistEl) gistEl.value = cfg.gistId || '';
+    if (tokenEl) {
+      tokenEl.type = 'password';
+      tokenEl.value = cfg.token || '';
+    }
     if (userEl) userEl.value = getActiveUsername();
-    if (passEl) passEl.value = '';
+    if (passEl) {
+      passEl.type = 'password';
+      passEl.value = '';
+    }
+    updateAuthModalPanels();
   }
 
   const el = document.getElementById(id);
