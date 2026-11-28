@@ -10,6 +10,7 @@ let appState = {
   transactions: [],
   categories: [],
   shortcuts: [],
+  deletedIds: {},
   updatedAt: 0
 };
 
@@ -17,6 +18,10 @@ let currentPeriod = 'month';
 let currentTxType = 'income';
 let pinBuffer = '';
 let charts = { income: null, expense: null, evolution: null };
+
+let isSyncingGist = false;
+let syncTimer = null;
+let pollInterval = null;
 
 // ==========================================
 // INICIALIZAÇÃO
@@ -34,11 +39,16 @@ document.addEventListener('DOMContentLoaded', async () => {
   lucide.createIcons();
   registerServiceWorker();
 
-  // Sincroniza com Gist ao abrir se configurado
   const gistCfg = getGistConfig();
-  if (gistCfg.token && gistCfg.gistId) {
+  if (gistCfg.token) {
     document.getElementById('btn-sync-now').classList.remove('hidden');
-    await pullFromGist();
+    if (gistCfg.gistId) {
+      await syncWithGist({ pushAfterPull: false, silent: true });
+      startRealtimePolling();
+    } else {
+      await syncWithGist({ pushAfterPull: true, silent: true });
+      startRealtimePolling();
+    }
   }
 });
 
@@ -136,31 +146,159 @@ function removePinConfig() {
 }
 
 // ==========================================
-// PERSISTÊNCIA LOCAL & GITHUB GIST SYNC
+// METADADOS, MERGE & EXCLUSÃO RASTREADA
+// ==========================================
+function ensureSyncMeta(state) {
+  const now = Date.now();
+  return {
+    transactions: (state.transactions || []).map(t => ({ ...t, updatedAt: t.updatedAt || now })),
+    categories: (state.categories || []).map(c => ({ ...c, updatedAt: c.updatedAt || now })),
+    shortcuts: (state.shortcuts || []).map(s => ({ ...s, updatedAt: s.updatedAt || now })),
+    deletedIds: state.deletedIds || {},
+    updatedAt: state.updatedAt || now
+  };
+}
+
+function markDeleted(id) {
+  appState.deletedIds = appState.deletedIds || {};
+  appState.deletedIds[id] = Date.now();
+}
+
+function mergeEntityArray(localArr = [], remoteArr = [], deletedIds = {}) {
+  const map = new Map();
+
+  for (const item of localArr) {
+    const itemTs = item.updatedAt || 0;
+    const delTs = deletedIds[item.id] || 0;
+    if (delTs > itemTs) continue;
+    map.set(item.id, { ...item, updatedAt: itemTs });
+  }
+
+  for (const remoteItem of remoteArr) {
+    const remoteTs = remoteItem.updatedAt || 0;
+    const delTs = deletedIds[remoteItem.id] || 0;
+    if (delTs > remoteTs) {
+      map.delete(remoteItem.id);
+      continue;
+    }
+
+    const existing = map.get(remoteItem.id);
+    if (!existing || remoteTs > (existing.updatedAt || 0)) {
+      map.set(remoteItem.id, { ...remoteItem, updatedAt: remoteTs });
+    }
+  }
+
+  return Array.from(map.values());
+}
+
+function mergeAppStates(localState, remoteState) {
+  const loc = ensureSyncMeta(localState);
+  const rem = ensureSyncMeta(remoteState);
+
+  const mergedDeleted = { ...loc.deletedIds };
+  for (const [id, ts] of Object.entries(rem.deletedIds)) {
+    if (!mergedDeleted[id] || ts > mergedDeleted[id]) {
+      mergedDeleted[id] = ts;
+    }
+  }
+
+  // Remove tombstones com mais de 90 dias
+  const cutoff = Date.now() - (90 * 24 * 60 * 60 * 1000);
+  for (const [id, ts] of Object.entries(mergedDeleted)) {
+    if (ts < cutoff) delete mergedDeleted[id];
+  }
+
+  return {
+    transactions: mergeEntityArray(loc.transactions, rem.transactions, mergedDeleted),
+    categories: mergeEntityArray(loc.categories, rem.categories, mergedDeleted),
+    shortcuts: mergeEntityArray(loc.shortcuts, rem.shortcuts, mergedDeleted),
+    deletedIds: mergedDeleted,
+    updatedAt: Math.max(loc.updatedAt || 0, rem.updatedAt || 0)
+  };
+}
+
+function statesAreEqual(a, b) {
+  return JSON.stringify(ensureSyncMeta(a)) === JSON.stringify(ensureSyncMeta(b));
+}
+
+// ==========================================
+// PERSISTÊNCIA LOCAL & SYNC AUTOMÁTICO
 // ==========================================
 function loadLocalData() {
   const raw = localStorage.getItem(STORAGE_KEY);
   if (raw) {
     try {
-      appState = JSON.parse(raw);
+      appState = ensureSyncMeta(JSON.parse(raw));
     } catch (e) {
       console.error('Erro ao ler localStorage', e);
+      appState = ensureSyncMeta({});
     }
+  } else {
+    appState = ensureSyncMeta({});
   }
+}
+
+function saveLocalOnly() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
 }
 
 async function persistData(syncCloud = true) {
   appState.updatedAt = Date.now();
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+  saveLocalOnly();
   renderAll();
 
   if (syncCloud) {
     const cfg = getGistConfig();
     if (cfg.token) {
-      await pushToGist();
+      scheduleGistSync(1200);
     }
   }
 }
+
+function scheduleGistSync(delayMs = 1200) {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => {
+    syncWithGist({ pushAfterPull: true, silent: true });
+  }, delayMs);
+}
+
+function startRealtimePolling() {
+  stopRealtimePolling();
+  const cfg = getGistConfig();
+  if (!cfg.token || !cfg.gistId) return;
+
+  pollInterval = setInterval(() => {
+    const hasOpenModal = document.querySelector(
+      '#modal-transaction:not(.hidden), #modal-categories:not(.hidden), #modal-shortcuts:not(.hidden), #modal-settings:not(.hidden)'
+    );
+    if (document.visibilityState === 'visible' && !hasOpenModal && !isSyncingGist) {
+      syncWithGist({ pushAfterPull: false, silent: true });
+    }
+  }, 25000);
+}
+
+function stopRealtimePolling() {
+  if (pollInterval) {
+    clearInterval(pollInterval);
+    pollInterval = null;
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    const cfg = getGistConfig();
+    if (cfg.token && cfg.gistId && !isSyncingGist) {
+      syncWithGist({ pushAfterPull: false, silent: true });
+    }
+  }
+});
+
+window.addEventListener('focus', () => {
+  const cfg = getGistConfig();
+  if (cfg.token && cfg.gistId && !isSyncingGist) {
+    syncWithGist({ pushAfterPull: false, silent: true });
+  }
+});
 
 function getGistConfig() {
   try {
@@ -186,6 +324,7 @@ async function saveGistConfig() {
   const gistId = document.getElementById('cfg-gist-id').value.trim();
 
   if (!token) {
+    stopRealtimePolling();
     localStorage.removeItem(GIST_CFG_KEY);
     document.getElementById('btn-sync-now').classList.add('hidden');
     setSyncStatus('local', 'Armazenamento Local');
@@ -196,87 +335,100 @@ async function saveGistConfig() {
   localStorage.setItem(GIST_CFG_KEY, JSON.stringify({ token, gistId }));
   document.getElementById('btn-sync-now').classList.remove('hidden');
 
-  if (gistId) {
-    await pullFromGist();
-  } else {
-    await pushToGist();
-  }
+  await syncWithGist({ pushAfterPull: true, silent: false });
+  startRealtimePolling();
   closeModal('modal-settings');
 }
 
 async function manualSyncGist() {
-  await pullFromGist();
-  await pushToGist();
+  clearTimeout(syncTimer);
+  await syncWithGist({ pushAfterPull: true, silent: false });
 }
 
-async function pullFromGist() {
+async function syncWithGist({ pushAfterPull = true, silent = false } = {}) {
   const cfg = getGistConfig();
-  if (!cfg.token || !cfg.gistId) return;
+  if (!cfg.token || isSyncingGist) return;
 
+  isSyncingGist = true;
   setSyncStatus('syncing', 'Sincronizando...');
-  try {
-    const res = await fetch(`https://api.github.com/gists/${cfg.gistId}`, {
-      headers: { Authorization: `Bearer ${cfg.token}` }
-    });
-    if (!res.ok) throw new Error('Falha ao buscar Gist');
-    const data = await res.json();
-    const file = data.files['financeiro-loja.json'];
-    if (file && file.content) {
-      const remoteState = JSON.parse(file.content);
-      if ((remoteState.updatedAt || 0) > (appState.updatedAt || 0)) {
-        appState = remoteState;
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
-        renderAll();
-      }
-    }
-    setSyncStatus('ok', 'Sincronizado (Gist)');
-  } catch (err) {
-    setSyncStatus('error', 'Offline / Erro Gist');
-  }
-}
-
-async function pushToGist() {
-  const cfg = getGistConfig();
-  if (!cfg.token) return;
-
-  setSyncStatus('syncing', 'Salvando na nuvem...');
-  const payload = {
-    description: 'CaixaPro - Backup Financeiro da Loja',
-    public: false,
-    files: {
-      'financeiro-loja.json': {
-        content: JSON.stringify(appState, null, 2)
-      }
-    }
-  };
 
   try {
-    const url = cfg.gistId
-      ? `https://api.github.com/gists/${cfg.gistId}`
-      : 'https://api.github.com/gists';
-    const method = cfg.gistId ? 'PATCH' : 'POST';
+    if (cfg.gistId) {
+      const res = await fetch(`https://api.github.com/gists/${cfg.gistId}`, {
+        headers: {
+          Authorization: `Bearer ${cfg.token}`,
+          Accept: 'application/vnd.github+json'
+        },
+        cache: 'no-store'
+      });
 
-    const res = await fetch(url, {
-      method,
-      headers: {
-        Authorization: `Bearer ${cfg.token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(payload)
-    });
+      if (!res.ok) throw new Error('Falha ao buscar Gist');
 
-    if (!res.ok) throw new Error('Erro na API GitHub');
-    const data = await res.json();
+      const data = await res.json();
+      const file = data.files && data.files['financeiro-loja.json'];
 
-    if (!cfg.gistId && data.id) {
-      cfg.gistId = data.id;
-      localStorage.setItem(GIST_CFG_KEY, JSON.stringify(cfg));
-      document.getElementById('cfg-gist-id').value = data.id;
-      showToast('Gist privado criado e sincronizado!');
+      if (file && file.content) {
+        const remoteState = ensureSyncMeta(JSON.parse(file.content));
+        const merged = mergeAppStates(appState, remoteState);
+        const changedLocally = !statesAreEqual(merged, appState);
+
+        appState = merged;
+        saveLocalOnly();
+
+        if (changedLocally) {
+          renderAll();
+          if (silent) showToast('Novos lançamentos sincronizados!');
+        }
+      }
     }
+
+    if (pushAfterPull || !cfg.gistId) {
+      appState.updatedAt = Date.now();
+      saveLocalOnly();
+
+      const payload = {
+        description: 'CaixaPro - Backup Financeiro da Loja',
+        public: false,
+        files: {
+          'financeiro-loja.json': {
+            content: JSON.stringify(appState, null, 2)
+          }
+        }
+      };
+
+      const url = cfg.gistId
+        ? `https://api.github.com/gists/${cfg.gistId}`
+        : 'https://api.github.com/gists';
+      const method = cfg.gistId ? 'PATCH' : 'POST';
+
+      const pushRes = await fetch(url, {
+        method,
+        headers: {
+          Authorization: `Bearer ${cfg.token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/vnd.github+json'
+        },
+        body: JSON.stringify(payload)
+      });
+
+      if (!pushRes.ok) throw new Error('Erro na API GitHub');
+      const pushData = await pushRes.json();
+
+      if (!cfg.gistId && pushData.id) {
+        cfg.gistId = pushData.id;
+        localStorage.setItem(GIST_CFG_KEY, JSON.stringify(cfg));
+        const gistInput = document.getElementById('cfg-gist-id');
+        if (gistInput) gistInput.value = pushData.id;
+        showToast('Gist privado criado e sincronizado!');
+      }
+    }
+
     setSyncStatus('ok', 'Sincronizado (Gist)');
   } catch (err) {
-    setSyncStatus('error', 'Salvo Local (Sem rede)');
+    setSyncStatus('error', navigator.onLine ? 'Erro Gist' : 'Offline (Local)');
+    if (!silent) showToast('Salvo localmente. Tentaremos sincronizar novamente.');
+  } finally {
+    isSyncingGist = false;
   }
 }
 
@@ -285,36 +437,38 @@ async function pushToGist() {
 // ==========================================
 function loadDemoData(notify = true) {
   const now = new Date();
+  const ts = Date.now();
   const iso = (daysAgo) => {
     const d = new Date(now);
     d.setDate(d.getDate() - daysAgo);
     return d.toISOString().slice(0, 16);
   };
 
-  appState = {
-    updatedAt: Date.now(),
+  appState = ensureSyncMeta({
+    updatedAt: ts,
+    deletedIds: {},
     categories: [
-      { id: 'cat-1', name: 'iFood', type: 'income', fee: 27 },
-      { id: 'cat-2', name: '99Food', type: 'income', fee: 18 },
-      { id: 'cat-3', name: 'Balcão / Pix', type: 'income', fee: 0 },
-      { id: 'cat-4', name: 'Mercado / Insumos', type: 'expense', fee: 0 },
-      { id: 'cat-5', name: 'Motoboy', type: 'expense', fee: 0 },
-      { id: 'cat-6', name: 'Taxas & Descontos', type: 'expense', fee: 0 }
+      { id: 'cat-1', name: 'iFood', type: 'income', fee: 27, updatedAt: ts },
+      { id: 'cat-2', name: '99Food', type: 'income', fee: 18, updatedAt: ts },
+      { id: 'cat-3', name: 'Balcão / Pix', type: 'income', fee: 0, updatedAt: ts },
+      { id: 'cat-4', name: 'Mercado / Insumos', type: 'expense', fee: 0, updatedAt: ts },
+      { id: 'cat-5', name: 'Motoboy', type: 'expense', fee: 0, updatedAt: ts },
+      { id: 'cat-6', name: 'Taxas & Descontos', type: 'expense', fee: 0, updatedAt: ts }
     ],
     shortcuts: [
-      { id: 'sc-1', label: '+ Venda iFood', categoryId: 'cat-1', amount: null },
-      { id: 'sc-2', label: '+ Pix Balcão', categoryId: 'cat-3', amount: null },
-      { id: 'sc-3', label: '- Diária Motoboy R$ 60', categoryId: 'cat-5', amount: 60 }
+      { id: 'sc-1', label: '+ Venda iFood', categoryId: 'cat-1', amount: null, updatedAt: ts },
+      { id: 'sc-2', label: '+ Pix Balcão', categoryId: 'cat-3', amount: null, updatedAt: ts },
+      { id: 'sc-3', label: '- Diária Motoboy R$ 60', categoryId: 'cat-5', amount: 60, updatedAt: ts }
     ],
     transactions: [
-      { id: 'tx-1', type: 'income', categoryId: 'cat-3', amount: 420.00, desc: 'Vendas balcão turno noite', date: iso(0), paid: true },
-      { id: 'tx-2', type: 'income', categoryId: 'cat-1', amount: 300.00, desc: 'Pedidos iFood (Bruto)', date: iso(0), paid: false },
-      { id: 'tx-3', type: 'expense', categoryId: 'cat-6', amount: 81.00, desc: 'Taxa automática iFood (27%)', date: iso(0), paid: false },
-      { id: 'tx-4', type: 'expense', categoryId: 'cat-4', amount: 152.50, desc: 'Compra de embalagens e refrigerantes', date: iso(1), paid: true },
-      { id: 'tx-5', type: 'expense', categoryId: 'cat-5', amount: 60.00, desc: 'Diária motoboy entrega', date: iso(1), paid: true },
-      { id: 'tx-6', type: 'income', categoryId: 'cat-2', amount: 250.00, desc: 'Repasse 99Food', date: iso(2), paid: true }
+      { id: 'tx-1', type: 'income', categoryId: 'cat-3', amount: 420.00, desc: 'Vendas balcão turno noite', date: iso(0), paid: true, updatedAt: ts },
+      { id: 'tx-2', type: 'income', categoryId: 'cat-1', amount: 300.00, desc: 'Pedidos iFood (Bruto)', date: iso(0), paid: false, updatedAt: ts },
+      { id: 'tx-3', type: 'expense', categoryId: 'cat-6', amount: 81.00, desc: 'Taxa automática iFood (27%)', date: iso(0), paid: false, updatedAt: ts },
+      { id: 'tx-4', type: 'expense', categoryId: 'cat-4', amount: 152.50, desc: 'Compra de embalagens e refrigerantes', date: iso(1), paid: true, updatedAt: ts },
+      { id: 'tx-5', type: 'expense', categoryId: 'cat-5', amount: 60.00, desc: 'Diária motoboy entrega', date: iso(1), paid: true, updatedAt: ts },
+      { id: 'tx-6', type: 'income', categoryId: 'cat-2', amount: 250.00, desc: 'Repasse 99Food', date: iso(2), paid: true, updatedAt: ts }
     ]
-  };
+  });
 
   persistData(false);
   if (notify) showToast('Dados de exemplo restaurados.');
@@ -322,6 +476,7 @@ function loadDemoData(notify = true) {
 
 function clearAllData() {
   if (!confirm('Tem certeza que deseja apagar TODOS os lançamentos?')) return;
+  appState.transactions.forEach(t => markDeleted(t.id));
   appState.transactions = [];
   persistData();
   closeModal('modal-settings');
@@ -346,10 +501,10 @@ function importBackup(event) {
     try {
       const parsed = JSON.parse(e.target.result);
       if (parsed.transactions && parsed.categories) {
-        appState = parsed;
+        appState = mergeAppStates(appState, ensureSyncMeta(parsed));
         persistData();
         closeModal('modal-settings');
-        showToast('Backup importado com sucesso!');
+        showToast('Backup importado e mesclado com sucesso!');
       } else {
         alert('Arquivo JSON inválido.');
       }
@@ -583,7 +738,6 @@ function renderCharts(baseTxs = null) {
   const textColor = isDark ? '#a1a1aa' : '#52525b';
   const gridColor = isDark ? '#27272a' : '#e4e4e7';
 
-  // Agrupamento por categoria
   const incMap = {}, expMap = {};
   const dailyMap = {};
 
@@ -603,7 +757,6 @@ function renderCharts(baseTxs = null) {
     }
   });
 
-  // 1. Gráfico Entradas
   if (charts.income) charts.income.destroy();
   charts.income = new Chart(document.getElementById('chart-income'), {
     type: 'doughnut',
@@ -622,7 +775,6 @@ function renderCharts(baseTxs = null) {
     }
   });
 
-  // 2. Gráfico Saídas
   if (charts.expense) charts.expense.destroy();
   charts.expense = new Chart(document.getElementById('chart-expense'), {
     type: 'doughnut',
@@ -641,7 +793,6 @@ function renderCharts(baseTxs = null) {
     }
   });
 
-  // 3. Gráfico Evolução Diária
   const sortedDays = Object.keys(dailyMap).sort();
   if (charts.evolution) charts.evolution.destroy();
   charts.evolution = new Chart(document.getElementById('chart-evolution'), {
@@ -755,6 +906,7 @@ function handleSaveTransaction(e, keepOpenForBatch = false) {
   const desc = document.getElementById('tx-desc').value.trim();
   const date = document.getElementById('tx-date').value;
   const paid = document.getElementById('tx-paid').checked;
+  const now = Date.now();
 
   if (!amount || amount <= 0) {
     showToast('Digite um valor maior que zero.');
@@ -764,37 +916,38 @@ function handleSaveTransaction(e, keepOpenForBatch = false) {
   if (id) {
     const idx = appState.transactions.findIndex(t => t.id === id);
     if (idx !== -1) {
-      appState.transactions[idx] = { id, type: currentTxType, categoryId, amount, desc, date, paid };
+      appState.transactions[idx] = { id, type: currentTxType, categoryId, amount, desc, date, paid, updatedAt: now };
     }
   } else {
     appState.transactions.push({
-      id: 'tx-' + Date.now(),
+      id: 'tx-' + now,
       type: currentTxType,
       categoryId,
       amount,
       desc,
       date,
-      paid
+      paid,
+      updatedAt: now
     });
 
-    // Registra taxa automática como saída detalhada se marcado
     const cat = getCategoryById(categoryId);
     const autoDeduct = document.getElementById('tx-auto-deduct-fee').checked;
     if (currentTxType === 'income' && cat.fee > 0 && autoDeduct) {
       const feeVal = Number((amount * (cat.fee / 100)).toFixed(2));
       let taxCat = appState.categories.find(c => c.type === 'expense' && c.name.toLowerCase().includes('taxa'));
       if (!taxCat) {
-        taxCat = { id: 'cat-tax-' + Date.now(), name: 'Taxas & Descontos', type: 'expense', fee: 0 };
+        taxCat = { id: 'cat-tax-' + now, name: 'Taxas & Descontos', type: 'expense', fee: 0, updatedAt: now };
         appState.categories.push(taxCat);
       }
       appState.transactions.push({
-        id: 'tx-fee-' + (Date.now() + 1),
+        id: 'tx-fee-' + (now + 1),
         type: 'expense',
         categoryId: taxCat.id,
         amount: feeVal,
         desc: `Taxa automática ${cat.name} (${cat.fee}%)`,
         date,
-        paid
+        paid,
+        updatedAt: now + 1
       });
     }
   }
@@ -834,6 +987,7 @@ function editTransaction(id) {
 
 function deleteTransaction(id) {
   if (!confirm('Deseja excluir este lançamento?')) return;
+  markDeleted(id);
   appState.transactions = appState.transactions.filter(t => t.id !== id);
   persistData();
   showToast('Lançamento excluído.');
@@ -843,6 +997,7 @@ function toggleTxPaid(id) {
   const tx = appState.transactions.find(t => t.id === id);
   if (tx) {
     tx.paid = !tx.paid;
+    tx.updatedAt = Date.now();
     persistData();
     showToast(tx.paid ? 'Marcado como efetivado!' : 'Marcado como pendente.');
   }
@@ -860,7 +1015,7 @@ function saveQuickCategory() {
   const fee = parseFloat(document.getElementById('quick-cat-fee').value) || 0;
   if (!name) return;
 
-  const newCat = { id: 'cat-' + Date.now(), name, type: currentTxType, fee };
+  const newCat = { id: 'cat-' + Date.now(), name, type: currentTxType, fee, updatedAt: Date.now() };
   appState.categories.push(newCat);
   persistData();
   populateCategorySelect();
@@ -892,7 +1047,7 @@ function addCategoryFromModal(e) {
   const fee = parseFloat(document.getElementById('cat-fee').value) || 0;
   if (!name) return;
 
-  appState.categories.push({ id: 'cat-' + Date.now(), name, type, fee });
+  appState.categories.push({ id: 'cat-' + Date.now(), name, type, fee, updatedAt: Date.now() });
   persistData();
   e.target.reset();
   renderCategoriesModal();
@@ -900,6 +1055,7 @@ function addCategoryFromModal(e) {
 
 function deleteCategory(id) {
   if (appState.categories.length <= 1) return;
+  markDeleted(id);
   appState.categories = appState.categories.filter(c => c.id !== id);
   persistData();
   renderCategoriesModal();
@@ -930,14 +1086,16 @@ function triggerShortcut(id) {
     if (confirm(`Lançar "${sc.label}" no valor de ${formatBRL(sc.amount)} agora?`)) {
       const cat = getCategoryById(sc.categoryId);
       const nowLocal = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+      const now = Date.now();
       appState.transactions.push({
-        id: 'tx-' + Date.now(),
+        id: 'tx-' + now,
         type: cat.type,
         categoryId: cat.id,
         amount: Number(sc.amount),
         desc: `Atalho: ${sc.label}`,
         date: nowLocal,
-        paid: true
+        paid: true,
+        updatedAt: now
       });
       persistData();
       showToast(`${sc.label} lançado!`);
@@ -968,13 +1126,14 @@ function addShortcut(e) {
   const amount = parseFloat(document.getElementById('sc-amount').value) || null;
   if (!label) return;
 
-  appState.shortcuts.push({ id: 'sc-' + Date.now(), label, categoryId, amount });
+  appState.shortcuts.push({ id: 'sc-' + Date.now(), label, categoryId, amount, updatedAt: Date.now() });
   persistData();
   e.target.reset();
   renderShortcutsModal();
 }
 
 function deleteShortcut(id) {
+  markDeleted(id);
   appState.shortcuts = appState.shortcuts.filter(s => s.id !== id);
   persistData();
   renderShortcutsModal();
