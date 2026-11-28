@@ -202,7 +202,6 @@ function mergeAppStates(localState, remoteState) {
     }
   }
 
-  // Remove tombstones com mais de 90 dias
   const cutoff = Date.now() - (90 * 24 * 60 * 60 * 1000);
   for (const [id, ts] of Object.entries(mergedDeleted)) {
     if (ts < cutoff) delete mergedDeleted[id];
@@ -354,7 +353,7 @@ async function syncWithGist({ pushAfterPull = true, silent = false } = {}) {
 
   try {
     if (cfg.gistId) {
-      const res = await fetch(`https://api.github.com/gists/${cfg.gistId}`, {
+      const res = await fetch(`https://api.github.com/gists/${cfg.gistId}?_t=${Date.now()}`, {
         headers: {
           Authorization: `Bearer ${cfg.token}`,
           Accept: 'application/vnd.github+json'
@@ -377,7 +376,7 @@ async function syncWithGist({ pushAfterPull = true, silent = false } = {}) {
 
         if (changedLocally) {
           renderAll();
-          if (silent) showToast('Novos lançamentos sincronizados!');
+          if (silent) showToast('Extrato e gráficos atualizados!');
         }
       }
     }
