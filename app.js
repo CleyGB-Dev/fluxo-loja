@@ -3,6 +3,8 @@
 // ==========================================
 const STORAGE_KEY = 'caixapro_loja_data_v1';
 const GIST_CFG_KEY = 'caixapro_gist_cfg_v1';
+const USER_INDEX_GIST_KEY = 'caixapro_user_index_gist_id_v1';
+const SESSION_USER_KEY = 'caixapro_username_v1';
 const PIN_HASH_KEY = 'caixapro_pin_hash_v1';
 const THEME_KEY = 'caixapro_theme_v1';
 
@@ -44,8 +46,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   const gistCfg = getGistConfig();
   if (gistCfg.token) {
     document.getElementById('btn-sync-now').classList.remove('hidden');
-    await syncWithGist({ pushIfDirty: !gistCfg.gistId, silent: true });
-    startRealtimePolling();
+    if (gistCfg.gistId) {
+      await syncWithGist({ pushIfDirty: false, silent: true });
+      startRealtimePolling();
+    }
   }
 });
 
@@ -76,6 +80,19 @@ function simpleHash(str) {
     hash |= 0;
   }
   return hash.toString();
+}
+
+async function hashPasswordSHA256(password) {
+  const cleanPass = String(password || '');
+  if (window.crypto && window.crypto.subtle) {
+    const encoder = new TextEncoder();
+    const data = encoder.encode(cleanPass);
+    const digest = await window.crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(digest))
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return simpleHash(cleanPass);
 }
 
 function checkPinLock() {
@@ -218,6 +235,195 @@ function statesAreEqual(a, b) {
 }
 
 // ==========================================
+// AUTENTICAÇÃO POR USUÁRIO + SENHA VIA GIST
+// ==========================================
+function githubHeaders(token) {
+  return {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/vnd.github+json'
+  };
+}
+
+function getActiveUsername() {
+  return localStorage.getItem(SESSION_USER_KEY) || '';
+}
+
+async function findOrCreateUserIndexGist(token) {
+  let indexGistId = localStorage.getItem(USER_INDEX_GIST_KEY) || '';
+
+  if (indexGistId) {
+    const checkRes = await fetch(`https://api.github.com/gists/${indexGistId}?_t=${Date.now()}`, {
+      headers: githubHeaders(token),
+      cache: 'no-store'
+    });
+    if (checkRes.ok) {
+      const data = await checkRes.json();
+      const file = data.files && data.files['caixapro-users.json'];
+      return {
+        gistId: indexGistId,
+        usersMap: file && file.content ? JSON.parse(file.content) : {}
+      };
+    }
+  }
+
+  const listRes = await fetch(`https://api.github.com/gists?per_page=100&_t=${Date.now()}`, {
+    headers: githubHeaders(token),
+    cache: 'no-store'
+  });
+
+  if (listRes.ok) {
+    const gists = await listRes.json();
+    const found = gists.find(g => g.files && g.files['caixapro-users.json']);
+    if (found) {
+      localStorage.setItem(USER_INDEX_GIST_KEY, found.id);
+      const content = found.files['caixapro-users.json'].content;
+      return {
+        gistId: found.id,
+        usersMap: content ? JSON.parse(content) : {}
+      };
+    }
+  }
+
+  const createRes = await fetch('https://api.github.com/gists', {
+    method: 'POST',
+    headers: githubHeaders(token),
+    body: JSON.stringify({
+      description: 'CaixaPro - Índice de Usuários',
+      public: false,
+      files: {
+        'caixapro-users.json': {
+          content: JSON.stringify({}, null, 2)
+        }
+      }
+    })
+  });
+
+  if (!createRes.ok) throw new Error('Não foi possível criar o índice de usuários.');
+  const created = await createRes.json();
+  localStorage.setItem(USER_INDEX_GIST_KEY, created.id);
+  return { gistId: created.id, usersMap: {} };
+}
+
+async function authenticateOrRegisterUser({ token, username, password, mode = 'login' }) {
+  const cleanUser = String(username || '').trim().toLowerCase();
+  const cleanPass = String(password || '').trim();
+
+  if (!token) throw new Error('Informe o Access Token do GitHub.');
+  if (!cleanUser || cleanUser.length < 3) {
+    throw new Error('O nome de usuário deve ter pelo menos 3 caracteres.');
+  }
+  if (!cleanPass || cleanPass.length < 4) {
+    throw new Error('A senha deve ter pelo menos 4 caracteres.');
+  }
+
+  const passHash = await hashPasswordSHA256(cleanPass);
+  const { gistId: indexGistId, usersMap } = await findOrCreateUserIndexGist(token);
+  const existingRecord = usersMap[cleanUser];
+
+  if (mode === 'register') {
+    if (existingRecord) {
+      throw new Error('Esse nome de usuário já existe. Use a opção Entrar.');
+    }
+
+    const dataGistRes = await fetch('https://api.github.com/gists', {
+      method: 'POST',
+      headers: githubHeaders(token),
+      body: JSON.stringify({
+        description: `CaixaPro - Dados de ${cleanUser}`,
+        public: false,
+        files: {
+          'financeiro-loja.json': {
+            content: JSON.stringify(ensureSyncMeta(appState), null, 2)
+          }
+        }
+      })
+    });
+
+    if (!dataGistRes.ok) throw new Error('Falha ao criar o Gist de dados do usuário.');
+    const createdDataGist = await dataGistRes.json();
+
+    usersMap[cleanUser] = {
+      gistId: createdDataGist.id,
+      passHash,
+      createdAt: Date.now()
+    };
+
+    const patchIndexRes = await fetch(`https://api.github.com/gists/${indexGistId}`, {
+      method: 'PATCH',
+      headers: githubHeaders(token),
+      body: JSON.stringify({
+        description: 'CaixaPro - Índice de Usuários',
+        public: false,
+        files: {
+          'caixapro-users.json': {
+            content: JSON.stringify(usersMap, null, 2)
+          }
+        }
+      })
+    });
+
+    if (!patchIndexRes.ok) throw new Error('Falha ao salvar usuário no índice.');
+
+    localStorage.setItem(SESSION_USER_KEY, cleanUser);
+    localStorage.setItem(GIST_CFG_KEY, JSON.stringify({ token, gistId: createdDataGist.id }));
+    return { username: cleanUser, gistId: createdDataGist.id };
+  }
+
+  if (!existingRecord) {
+    throw new Error('Usuário não encontrado. Cadastre-o primeiro.');
+  }
+  if (existingRecord.passHash !== passHash) {
+    throw new Error('Senha incorreta para este usuário.');
+  }
+
+  localStorage.setItem(SESSION_USER_KEY, cleanUser);
+  localStorage.setItem(GIST_CFG_KEY, JSON.stringify({ token, gistId: existingRecord.gistId }));
+  return { username: cleanUser, gistId: existingRecord.gistId };
+}
+
+async function handleUserAuthSubmit(mode = 'login') {
+  const tokenEl = document.getElementById('cfg-gist-token');
+  const userEl = document.getElementById('cfg-username');
+  const passEl = document.getElementById('cfg-password');
+
+  const token = tokenEl ? tokenEl.value.trim() : getGistConfig().token;
+  const username = userEl ? userEl.value.trim() : '';
+  const password = passEl ? passEl.value : '';
+
+  try {
+    setSyncStatus('syncing', 'Autenticando...');
+    const session = await authenticateOrRegisterUser({ token, username, password, mode });
+
+    if (passEl) passEl.value = '';
+    const gistInput = document.getElementById('cfg-gist-id');
+    if (gistInput) gistInput.value = session.gistId;
+
+    document.getElementById('btn-sync-now').classList.remove('hidden');
+    hasPendingCloudPush = false;
+
+    await syncWithGist({ pushIfDirty: false, silent: false });
+    startRealtimePolling();
+    closeModal('modal-settings');
+    showToast(`Conectado como ${session.username}!`);
+  } catch (err) {
+    setSyncStatus('error', 'Falha no login');
+    showToast(err.message || 'Erro ao autenticar.');
+  }
+}
+
+function logoutGistSession() {
+  stopRealtimePolling();
+  hasPendingCloudPush = false;
+  localStorage.removeItem(SESSION_USER_KEY);
+  localStorage.removeItem(GIST_CFG_KEY);
+  document.getElementById('btn-sync-now').classList.add('hidden');
+  setSyncStatus('local', 'Armazenamento Local');
+  closeModal('modal-settings');
+  showToast('Sessão encerrada. Dados locais mantidos.');
+}
+
+// ==========================================
 // PERSISTÊNCIA LOCAL & SYNC ADAPTATIVO
 // ==========================================
 function touchUserActivity() {
@@ -260,7 +466,7 @@ async function persistData(syncCloud = true) {
   if (syncCloud) {
     hasPendingCloudPush = true;
     const cfg = getGistConfig();
-    if (cfg.token) {
+    if (cfg.token && cfg.gistId) {
       scheduleGistSync(1200);
     }
   }
@@ -344,15 +550,20 @@ function setSyncStatus(state, text) {
 
 async function saveGistConfig() {
   const token = document.getElementById('cfg-gist-token').value.trim();
-  const gistId = document.getElementById('cfg-gist-id').value.trim();
+  const gistIdInput = document.getElementById('cfg-gist-id');
+  const gistId = gistIdInput ? gistIdInput.value.trim() : getGistConfig().gistId;
+  const userEl = document.getElementById('cfg-username');
+  const passEl = document.getElementById('cfg-password');
+  const username = userEl ? userEl.value.trim() : '';
+  const password = passEl ? passEl.value : '';
 
   if (!token) {
-    stopRealtimePolling();
-    hasPendingCloudPush = false;
-    localStorage.removeItem(GIST_CFG_KEY);
-    document.getElementById('btn-sync-now').classList.add('hidden');
-    setSyncStatus('local', 'Armazenamento Local');
-    showToast('Sincronização Gist desativada.');
+    logoutGistSession();
+    return;
+  }
+
+  if (username && password) {
+    await handleUserAuthSubmit('login');
     return;
   }
 
@@ -416,8 +627,11 @@ async function syncWithGist({ pushIfDirty = false, silent = false } = {}) {
       appState.updatedAt = Date.now();
       saveLocalOnly();
 
+      const activeUser = getActiveUsername();
       const payload = {
-        description: 'CaixaPro - Backup Financeiro da Loja',
+        description: activeUser
+          ? `CaixaPro - Backup de ${activeUser}`
+          : 'CaixaPro - Backup Financeiro da Loja',
         public: false,
         files: {
           'financeiro-loja.json': {
@@ -433,11 +647,7 @@ async function syncWithGist({ pushIfDirty = false, silent = false } = {}) {
 
       const pushRes = await fetch(url, {
         method,
-        headers: {
-          Authorization: `Bearer ${cfg.token}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/vnd.github+json'
-        },
+        headers: githubHeaders(cfg.token),
         body: JSON.stringify(payload)
       });
 
@@ -454,7 +664,8 @@ async function syncWithGist({ pushIfDirty = false, silent = false } = {}) {
     }
 
     hasPendingCloudPush = false;
-    setSyncStatus('ok', 'Sincronizado (Gist)');
+    const activeUser = getActiveUsername();
+    setSyncStatus('ok', activeUser ? `Sincronizado (${activeUser})` : 'Sincronizado (Gist)');
   } catch (err) {
     setSyncStatus('error', navigator.onLine ? 'Erro Gist' : 'Offline (Local)');
     if (!silent) showToast('Salvo localmente. Tentaremos sincronizar novamente.');
@@ -1178,8 +1389,15 @@ function openModal(id) {
   if (id === 'modal-shortcuts') renderShortcutsModal();
   if (id === 'modal-settings') {
     const cfg = getGistConfig();
-    document.getElementById('cfg-gist-token').value = cfg.token || '';
-    document.getElementById('cfg-gist-id').value = cfg.gistId || '';
+    const tokenEl = document.getElementById('cfg-gist-token');
+    const gistEl = document.getElementById('cfg-gist-id');
+    const userEl = document.getElementById('cfg-username');
+    const passEl = document.getElementById('cfg-password');
+
+    if (tokenEl) tokenEl.value = cfg.token || '';
+    if (gistEl) gistEl.value = cfg.gistId || '';
+    if (userEl) userEl.value = getActiveUsername();
+    if (passEl) passEl.value = '';
   }
 
   const el = document.getElementById(id);
